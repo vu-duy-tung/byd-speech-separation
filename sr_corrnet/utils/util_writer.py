@@ -43,9 +43,21 @@ class MyWriter(SummaryWriter):
 
 
 def fig_to_np(fig):
-    data = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
-    data = data.reshape(fig.canvas.get_width_height()[::-1] + (3,))
-    return data
+    """RGB uint8 image from an Agg canvas (matplotlib 3.8+ dropped tostring_rgb)."""
+    fig.canvas.draw()
+    buf = getattr(fig.canvas, "buffer_rgba", None)
+    if buf is not None:
+        return np.asarray(buf())[..., :3].copy()
+    tostring = getattr(fig.canvas, "tostring_rgb", None)
+    if tostring is not None:
+        data = np.frombuffer(tostring(), dtype=np.uint8)
+        return data.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+    tostring_argb = getattr(fig.canvas, "tostring_argb", None)
+    if tostring_argb is not None:
+        argb = np.frombuffer(tostring_argb(), dtype=np.uint8)
+        argb = argb.reshape(fig.canvas.get_width_height()[::-1] + (4,))
+        return argb[..., 1:]
+    raise AttributeError("Agg canvas has neither buffer_rgba, tostring_rgb, nor tostring_argb")
 
 def _array_to_plot(data, origin='lower', clim=(-80, 20), xlabel=None, ylabel=None):
     """Convert a 2D array to a numpy image array via matplotlib."""

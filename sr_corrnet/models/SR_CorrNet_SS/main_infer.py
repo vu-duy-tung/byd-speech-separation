@@ -37,7 +37,7 @@ def setup_inference(args):
     base_dir = os.path.dirname(os.path.abspath(__file__))
     ckpt_path = os.path.join(base_dir, f"log/log_{Path(config_name).stem}", "scratch_weights")
 
-    start_epoch = util_engine.load_last_checkpoint_n_get_epoch(ckpt_path, model, location=device)
+    start_epoch, _ = util_engine.load_last_checkpoint_n_get_epoch(ckpt_path, model, location=device)
     logger.info(f"Loaded checkpoint from {ckpt_path}, epoch {start_epoch - 1}")
 
     # Create inference engine
@@ -97,14 +97,13 @@ def run_inference(engine, dataloaders, output_dir=None, config_name=None, start_
 
 
 def _infer_dataloader(engine, dataloader, dump_dir):
-    """Process inference from dataloader — per-sample with n_spks forwarding."""
+    """Process inference from dataloader. Speaker count is inferred (unknown N)."""
     n_utts = 0
     pbar = tqdm(total=len(dataloader), unit='batch', desc='INFERENCE',
                 colour="CYAN", dynamic_ncols=True, bar_format=PBAR_FMT)
 
     for batch in dataloader:
-        key, mixture, n_spks = batch['key'], batch['mixture'], batch['n_spks']
-        n_spks_prior = None if engine.test_unknown_n_spks else n_spks
+        key, mixture = batch['key'], batch['mixture']
 
         # Per-sample processing
         for b in range(len(key)):
@@ -113,12 +112,11 @@ def _infer_dataloader(engine, dataloader, dump_dir):
                 waveform_b = waveform_b.T  # (L, M) -> (M, L)
             elif waveform_b.dim() == 1:
                 waveform_b = waveform_b.unsqueeze(0)  # (L,) -> (1, L)
-            n_spks_b = n_spks_prior[b] if n_spks_prior is not None else None
             # SS std normalization
             waveform_b = waveform_b / (waveform_b.std(dim=-1, keepdim=True) + 1e-8)
             # STFT -> single-pass forward -> iSTFT
             stft = engine.stft(waveform_b.to(engine.device), cplx=True)
-            seg_result = engine._single_pass_session(stft, n_spks=n_spks_b)
+            seg_result = engine._single_pass_session(stft)
             stft_out = seg_result["stft_out"]  # (N, F, T)
             waveforms = [
                 engine.istft(stft_out[i], cplx=True, squeeze=True)

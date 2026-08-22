@@ -16,7 +16,7 @@ Waveform-level API::
     # Process a waveform tensor
     import torch
     waveform = torch.randn(1, 160000)
-    result = model.process_waveform(waveform, n_spks=torch.tensor(2))
+    result = model.process_waveform(waveform)
     # result["waveforms"] -> list of per-speaker waveform tensors
 
     # Process a wav file and save outputs
@@ -59,10 +59,10 @@ class _BaseInference:
 
     Public API:
         from_pretrained(config, checkpoint_path, device="cuda:0", **kwargs)
-        process_file(input_path, output_dir=None, n_spks=None) -> dict
-        process_waveform(waveform, n_spks=None) -> dict
-        process_stft(stft_input, n_spks=None) -> dict
-        process_stft_chunk(stft_chunk, n_spks=None) -> dict
+        process_file(input_path, output_dir=None) -> dict
+        process_waveform(waveform) -> dict
+        process_stft(stft_input) -> dict
+        process_stft_chunk(stft_chunk) -> dict
     """
 
     _VARIANT: str  # overridden by each subclass
@@ -291,16 +291,17 @@ class _BaseInference:
         """Return the device of the underlying engine."""
         return self.engine.device
 
-    def process_stft_chunk(self, stft_chunk, n_spks=None):
+    def process_stft_chunk(self, stft_chunk):
         """Process a single STFT chunk through the model.
 
         Thin wrapper around ``engine.infer_chunk()``.  Takes a complex-valued
         STFT tensor and returns the structured result dict.
 
+        Speaker count is inferred by the attractor presence head.
+
         Args:
             stft_chunk: Complex STFT tensor of shape ``(M, F, T)`` on the
                 correct device (use ``self.device``).
-            n_spks: Optional speaker count hint (``torch.Tensor``).
 
         Returns:
             dict with keys:
@@ -314,20 +315,21 @@ class _BaseInference:
             ``waveform / (waveform.std(dim=-1, keepdim=True) + 1e-8)``
             then ``model.stft(waveform, cplx=True)``.
         """
-        return self.engine.infer_chunk(stft_chunk, n_spks=n_spks)
+        return self.engine.infer_chunk(stft_chunk)
 
     @torch.inference_mode()
-    def process_stft(self, stft_input, n_spks=None):
+    def process_stft(self, stft_input):
         """Process a full STFT input (STFT in, STFT out), single-pass.
 
         Accepts and returns STFT-domain data.  Apply ``model.istft()`` to
         convert the output back to waveforms.  For long inputs requiring
         chunk-based processing, call ``process_stft`` on segments directly.
 
+        Speaker count is inferred by the attractor presence head.
+
         Args:
             stft_input: Complex STFT tensor ``(M, F, T)``.  Automatically
                 moved to ``self.device`` if not already there.
-            n_spks: Optional speaker count hint (``torch.Tensor``).
 
         Returns:
             dict with keys:
@@ -348,19 +350,19 @@ class _BaseInference:
                 "Ensure your STFT input was computed from a std-normalized waveform."
             )
 
-        return self.engine._single_pass_session(mixture_stft, n_spks=n_spks)
+        return self.engine._single_pass_session(mixture_stft)
 
-    def process_waveform(self, waveform, n_spks=None):
+    def process_waveform(self, waveform):
         """Process a raw waveform tensor.
 
         Applies SS-specific std normalization internally before inference.
+        Speaker count is inferred by the attractor presence head.
         This release does not support CSS chunking; for long-form audio,
         process in segments.
 
         Args:
             waveform: ``(M, L)`` or ``(L,)`` float tensor. Values should be
                 normalised to ``[-1, 1]`` (raw PCM float).
-            n_spks: Optional speaker count hint (``torch.Tensor``).
 
         Returns:
             dict with keys:
@@ -375,7 +377,7 @@ class _BaseInference:
         waveform = waveform / (waveform.std(dim=-1, keepdim=True) + 1e-8)
         # STFT -> single-pass -> iSTFT
         mixture_stft = self.engine.stft(waveform.to(self.device), cplx=True)
-        result = self.engine._single_pass_session(mixture_stft, n_spks=n_spks)
+        result = self.engine._single_pass_session(mixture_stft)
         stft_out = result["stft_out"]  # (N, F, T)
         waveforms = [
             self.engine.istft(stft_out[i], cplx=True, squeeze=True)
@@ -383,19 +385,19 @@ class _BaseInference:
         ]
         return {"waveforms": waveforms, "vad": None, "doa": None}
 
-    def process_file(self, input_path, output_dir=None, n_spks=None):
+    def process_file(self, input_path, output_dir=None):
         """Process a single audio file.
 
         Loads the file, selects microphone channels according to the config,
         runs inference, and optionally saves outputs using the variant's
-        native ``save_outputs()`` function.  This release does not support
-        CSS chunking; for long-form audio, process in segments.
+        native ``save_outputs()`` function.  Speaker count is inferred by
+        the attractor presence head.  This release does not support CSS
+        chunking; for long-form audio, process in segments.
 
         Args:
             input_path: Path to a ``.wav`` file (str or Path).
             output_dir: Directory for saving output files. When ``None``,
                 inference results are returned but not written to disk.
-            n_spks: Optional speaker count hint (``torch.Tensor``).
 
         Returns:
             dict with keys:
@@ -425,7 +427,7 @@ class _BaseInference:
                 "Results may be degraded."
             )
 
-        result = self.process_waveform(mixture, n_spks=n_spks)
+        result = self.process_waveform(mixture)
 
         if output_dir is not None:
             output_dir = str(output_dir)
@@ -445,10 +447,9 @@ class _BaseInference:
 class SSInference(_BaseInference):
     """Inference wrapper for the Speech Separation (SS) variant.
 
-    Note: SS models expect n_spks to be provided unless the model was
-    trained with ``is_var_spks=True`` / ``test_unknown_n_spks=True``.
-    Pass ``n_spks=torch.tensor(2)`` to ``process_waveform()`` / ``process_file()``
-    when the speaker count is known in advance.
+    Note: SS models with ``is_var_spks=True`` always infer speaker count
+    from the attractor presence head (unknown-$N$). Ground-truth $N$ is
+    used only during training.
     """
 
     _VARIANT = "sr_corrnet.models.SR_CorrNet_SS"

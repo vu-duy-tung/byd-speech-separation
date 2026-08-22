@@ -82,7 +82,7 @@ result = model.process_file("input.wav", output_dir="output/")
 
 # Or process a waveform tensor directly
 waveform = torch.randn(1, 160000)            # (channels, samples)
-result = model.process_waveform(waveform, n_spks=torch.tensor(2))
+result = model.process_waveform(waveform)
 ```
 
 For STFT-domain I/O or finer-grained processing, see the [Library API](#library-api) section below.
@@ -121,7 +121,7 @@ model = SSInference.from_pretrained(
 )
 ```
 
-For SS models with a known speaker count, pass `n_spks=torch.tensor(2)` to inference methods.
+Speaker count is inferred by the attractor presence head (unknown $N$). Ground-truth $N$ is used only during training.
 
 ### Batch Processing
 
@@ -141,7 +141,7 @@ result = model.process_file("input.wav", output_dir="output/")
 import torch
 waveform = torch.randn(1, 160000)  # (channels, samples)
 
-result = model.process_waveform(waveform, n_spks=torch.tensor(2))
+result = model.process_waveform(waveform)
 # result["waveforms"] -> list of per-speaker 1-D tensors
 ```
 

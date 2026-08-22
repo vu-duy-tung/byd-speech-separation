@@ -123,8 +123,14 @@ class MultiHeadSelfAttention(nn.Module):
             query, key = self.apply_rope(query, key)
         
         
+        seq_len = input.shape[1]
+        cfg = dict(self.flash_attention_config)
+        if seq_len < 2:
+            # Flash / some mem-efficient kernels reject seq_len=1 (1mix cross-spk).
+            cfg = dict(enable_flash=False, enable_math=True, enable_mem_efficient=True)
+
         # pytorch 2.0 flash attention: q, k, v, mask, dropout, softmax_scale
-        with th.backends.cuda.sdp_kernel(**self.flash_attention_config):
+        with th.backends.cuda.sdp_kernel(**cfg):
             output = nn.functional.scaled_dot_product_attention(
                 query=query,
                 key=key,

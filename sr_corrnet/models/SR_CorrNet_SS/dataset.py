@@ -1,15 +1,63 @@
 import os
+import re
 import torch
 import torch.nn as nn
 import random
 import librosa
 import numpy as np
+import soundfile as sf
 
 from sr_corrnet.utils import util_dataset
 from sr_corrnet.utils.decorators import logger_wraps
 from loguru import logger
 from torch.utils.data import Dataset, DataLoader, ConcatDataset
 
+
+def _n_spks_from_subset_name(name: str) -> int:
+    """Parse leading speaker count from subset keys like ``5mix_both`` / ``2mix``."""
+    m = re.match(r"(\d+)mix", str(name))
+    if not m:
+        raise ValueError(f"Cannot infer n_spks from subset_dir name={name!r}")
+    return int(m.group(1))
+
+
+def _kind_from_subset_name(name: str) -> str:
+    s = str(name)
+    if s.endswith("_clean") or "_clean" in s:
+        return "clean"
+    if s.endswith("_reverb") or "_reverb" in s:
+        return "reverb"
+    if s.endswith("_both") or "_both" in s:
+        return "both"
+    return "other"
+
+
+def _build_concat_sample_weights(dataset_sub, weight_cfg, kind_weight_cfg=None):
+    """Per-index sampling weights for ConcatDataset (upsample high-N mixes)."""
+    if not weight_cfg and not kind_weight_cfg:
+        return None
+    wmap = {int(k): float(v) for k, v in (weight_cfg or {}).items()}
+    kind_map = {str(k): float(v) for k, v in (kind_weight_cfg or {}).items()}
+    weights = []
+    summary = {}
+    for sub_dir, ds in dataset_sub.items():
+        n = _n_spks_from_subset_name(sub_dir)
+        w = float(wmap.get(n, 1.0))
+        kind = _kind_from_subset_name(sub_dir)
+        w *= float(kind_map.get(kind, 1.0))
+        weights.extend([w] * len(ds))
+        summary[sub_dir] = (len(ds), w, kind, n)
+    total_w = sum(weights)
+    if total_w <= 0:
+        return None
+    logger.info("sample_weight (count, weight → expected share):")
+    by_n = {}
+    for sub_dir, (n_utts, w, kind, n) in summary.items():
+        share = 100.0 * (n_utts * w) / total_w
+        logger.info(f"  {sub_dir}: n={n_utts} w={w:g} kind={kind} → ~{share:.1f}% of draws")
+        by_n[n] = by_n.get(n, 0.0) + share
+    logger.info("  by n_spks → " + " ".join(f"N={k}:{v:.1f}%" for k, v in sorted(by_n.items())))
+    return torch.tensor(weights, dtype=torch.double)
 
 
 @logger_wraps()
@@ -46,8 +94,17 @@ def get_multi_dataloaders(partitions, config):
                     drop_last = False,
                     collate_fn = _collate)
         else:
+            concat = ConcatDataset(list(dataset_sub.values()))
+            if partition == "train":
+                concat.sample_weights = _build_concat_sample_weights(
+                    dataset_sub,
+                    dataset_config.get("n_spks_sample_weight"),
+                    dataset_config.get("kind_sample_weight"),
+                )
+            else:
+                concat.sample_weights = None
             dataloaders[partition] = DataLoader(
-                dataset = ConcatDataset(dataset_sub.values()),
+                dataset = concat,
                 batch_size = 1,
                 shuffle = True,
                 pin_memory = loader_config["pin_memory"],
@@ -111,8 +168,17 @@ class MyDataset(Dataset):
         self.wave_dict_mix = util_dataset.parse_scps(wave_scp_mix)
         self.wave_dict_noise = util_dataset.parse_scps(wave_scp_noise) if wave_scp_noise else None
         self.wave_keys = list(self.wave_dict_mix.keys())
-        logger.info(f"Create MyDataset for {wave_scp_mix} with {len(self.wave_dict_mix)} utterances")
+        self.n_spks = len(wave_scp_srcs)
+        logger.info(f"Create MyDataset for {wave_scp_mix} with {len(self.wave_dict_mix)} utterances (n_spks={self.n_spks})")
         self.dynamic_mixing = dynamic_mixing
+
+    def _load_wav(self, file):
+        """Load mono (ref-ch) audio, resample to self.fs. Faster than librosa.load."""
+        wav, sr = sf.read(file, dtype="float32", always_2d=True)
+        wav = wav[:, 0] if wav.shape[1] == 1 else wav[:, min(self.ref_ch, wav.shape[1] - 1)]
+        if sr != self.fs:
+            wav = librosa.resample(wav, orig_sr=sr, target_sr=self.fs, res_type="soxr_qq")
+        return wav
     
     def __len__(self):
         return len(self.wave_dict_mix)
@@ -146,9 +212,7 @@ class MyDataset(Dataset):
         for idx, file in enumerate(files):
             if not os.path.exists(file):
                 raise FileNotFoundError("Input file {} do not exists!".format(file))
-            samps_tmp, _ = librosa.load(file, sr=self.fs, mono=False)
-            if len(samps_tmp.shape) == 2:
-                samps_tmp = samps_tmp[self.ref_ch]
+            samps_tmp = self._load_wav(file)
 
             gain = pow(10,-random.uniform(-3,3)/20)
             # Speed Augmentation
@@ -174,15 +238,14 @@ class MyDataset(Dataset):
         # files = [wave_dict_src[key] for wave_dict_src in self.wave_dict_srcs]
         for file in files:
             if not os.path.exists(file): raise FileNotFoundError(f"Input file {file} do not exists!")
-            samps_tmp, _ = librosa.load(file, sr=self.fs, mono=False)
-            if len(samps_tmp.shape) == 2:
-                samps_tmp = samps_tmp[self.ref_ch]
-            samps_src.append(samps_tmp)
+            samps_src.append(self._load_wav(file))
         
         file = self.wave_dict_mix[key]    
         if not os.path.exists(file): raise FileNotFoundError(f"Input file {file} do not exists!")
-        samps_mix, _ = librosa.load(file, sr=self.fs, mono=False)
-        samps_mix = np.transpose(samps_mix) if len(samps_mix.shape) == 2 else samps_mix
+        samps_mix = self._load_wav(file)
+        min_len = min([len(samps_mix)] + [len(s) for s in samps_src])
+        samps_mix = samps_mix[:min_len]
+        samps_src = [s[:min_len] for s in samps_src]
         if self.partition != "test":
             if len(samps_mix) > self.max_len:
                 start = random.randint(0,len(samps_mix)-self.max_len)
@@ -193,7 +256,8 @@ class MyDataset(Dataset):
     
     def __getitem__(self, index):
         key = self.wave_keys[index]
-        if any(key not in self.wave_dict_srcs[i] for i in range(len(self.wave_dict_srcs)-2)) or key not in self.wave_dict_mix: raise KeyError(f"Could not find utterance {key}")
+        if any(key not in src for src in self.wave_dict_srcs) or key not in self.wave_dict_mix:
+            raise KeyError(f"Could not find utterance {key}")
         if self.dynamic_mixing:
             samps_mix, samps_src, n_spks, pres_list = self._dynamic_mixing(key)
         else:

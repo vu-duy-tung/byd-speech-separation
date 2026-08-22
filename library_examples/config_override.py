@@ -7,11 +7,10 @@ DEVICE = "cuda:0"
 CONFIG = "1ch_WSJ_fix_2spk.yaml"
 
 waveform = torch.randn(1, 16000)  # replace with real 8 kHz audio
-n_spks = torch.tensor(2)
 
-# --- 1. Process a waveform with explicit speaker count ---
+# --- 1. Process a waveform (speaker count inferred by the presence head) ---
 model = SSInference.from_pretrained(CONFIG, device=DEVICE)
-result = model.process_waveform(waveform, n_spks=n_spks)
+result = model.process_waveform(waveform)
 print(f"Separated {len(result['waveforms'])} speakers")
 
 # --- 2. Dict-based config loading with field override ---
@@ -22,4 +21,3 @@ model = SSInference.from_pretrained(config=yaml_dict, device=DEVICE)
 
 # --- 3. Process a file and save separated outputs ---
 # result = model.process_file("input.wav", output_dir="output/")
-

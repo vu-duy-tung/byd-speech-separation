@@ -15,12 +15,12 @@ Library usage example::
 
     # STFT -> infer_chunk -> iSTFT
     stft_chunk = engine.stft(waveform.to(device), cplx=True)  # (M, F, T)
-    result = engine.infer_chunk(stft_chunk, n_spks=torch.tensor(2))
+    result = engine.infer_chunk(stft_chunk)
     # result["stft_out"] -> (N, M_o, F, T) complex per-speaker STFT
 """
 import torch
 
-from sr_corrnet.utils import util_stft
+from sr_corrnet.utils import util_dist, util_stft
 
 
 class EngineInfer:
@@ -46,6 +46,13 @@ class EngineInfer:
         """
         self.model = model
         self.model.eval()
+        # Recorr inject_after_steps keys off _train_step. Infer never runs the
+        # train loop, so mark injection as past the threshold (eval already
+        # injects; this keeps the contract if that guard is tightened later).
+        bare = util_dist.unwrap_model(self.model)
+        after = int(getattr(bare, "recorr_inject_after_steps", 0) or 0)
+        if after > 0:
+            bare._train_step = max(int(getattr(bare, "_train_step", 0)), after)
         self.device = device
 
         self.ref_ch = config["model"].get("ref_ch", 0)
@@ -59,13 +66,13 @@ class EngineInfer:
     # ── Layer 1: Chunk-level ──────────────────────────────────────────────────
 
     @torch.inference_mode()
-    def infer_chunk(self, stft_chunk, n_spks=None):
+    def infer_chunk(self, stft_chunk):
         """Process a single STFT chunk through the SS model.
+
+        Speaker count is inferred by the attractor presence head.
 
         Args:
             stft_chunk: (M, F, T) complex STFT tensor — already on self.device
-            n_spks: speaker count tensor (from dataloader batch) or None.
-                    Forwarded to model; None means model infers speaker count.
 
         Returns:
             dict with:
@@ -81,7 +88,7 @@ class EngineInfer:
 
         # Model adds batch dim internally when input is 3-D (model.py line 55-56)
         # out: list of N tensors, each (B=1, M_o, F, T, 2) — real/imag at last dim
-        out, out_aux, pres = self.model(model_input, n_spks=n_spks)
+        out, out_aux, pres = self.model(model_input, n_spks=None)
 
         # Handle variable-speaker case where model returns empty list
         if len(out) == 0:
@@ -101,14 +108,15 @@ class EngineInfer:
 
         return {"stft_out": estim_stft, "vad": None, "doa": None, "pres": pres}
 
-    def _single_pass_session(self, mixture_stft, n_spks=None):
+    def _single_pass_session(self, mixture_stft):
         """Single forward pass: forwards the entire STFT through the model and
         extracts ref_ch from the per-speaker output. Used by
         ``process_waveform``/``process_stft`` for finite-mixture separation.
 
+        Speaker count is inferred by the attractor presence head.
+
         Args:
             mixture_stft: (M, F, T) complex STFT — already on self.device
-            n_spks: speaker count tensor or None — forwarded to model
 
         Returns:
             dict with:
@@ -116,7 +124,7 @@ class EngineInfer:
               'vad': None
               'doa': None
         """
-        chunk_result = self.infer_chunk(mixture_stft, n_spks=n_spks)
+        chunk_result = self.infer_chunk(mixture_stft)
         stft_out = chunk_result["stft_out"]  # (N, M_o, F, T)
         # Select ref_ch: (N, M_o, F, T) → (N, F, T)
         stft_out = stft_out[:, self.ref_ch, :, :]

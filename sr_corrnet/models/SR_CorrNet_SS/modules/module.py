@@ -39,24 +39,108 @@ class Encoder(nn.Module):
         return h
 
     @torch.no_grad()
-    def get_correlation(self, x, x_mf): 
-        # x : B, F, T
-        # x_mf : B, M, L, F, T
-        x_rms = torch.sqrt(torch.mean(x.abs()**2, dim=2, keepdim=True) + 1.0e-12) # B, F, 1
-        x = x / x_rms
-        x_mf = x_mf / x_rms.reshape(x.shape[0],1,1,-1,1)
+    def get_correlation(self, x, x_mf, return_complex=False):
+        return scot_correlation(x, x_mf, return_complex=return_complex)
 
-        x_abs = x.abs()
-        x_mf_abs = x_mf.abs()
-        corr = torch.einsum("...ft,...mlft->...tflm", x, x_mf.conj()) # B, T, F, L_tf, M
-        scot = torch.einsum("...ft,...mlft->...tflm", x_abs, x_mf_abs) # B, T, F, L_tf, M
-        corr = corr / torch.sqrt(scot + 1.0e-12)
-        B, T, F = corr.shape[:3]
-        corr = torch.view_as_real(corr) # B, T, F, L_t*L_t, L_f*L_f, M*M, 2
-        corr = corr.reshape(B, T, F, -1) # B, T, F, L_t*L_t, L_f*L_f, M*M
-        return corr
-        
-    
+
+def scot_correlation(x, x_mf, return_complex=False):
+    """SCOT(x, x̃). Differentiable; Encoder.get_correlation wraps this in no_grad.
+
+    x : B, F, T
+    x_mf : B, M, L, F, T
+    corr_flat : B, T, F, 2ML
+    corr : B, T, F, L, M
+    """
+    x_rms = torch.sqrt(torch.mean(x.abs() ** 2, dim=2, keepdim=True) + 1.0e-12)
+    x = x / x_rms
+    x_mf = x_mf / x_rms.reshape(x.shape[0], 1, 1, -1, 1)
+    x_abs = x.abs()
+    x_mf_abs = x_mf.abs()
+    corr = torch.einsum("...ft,...mlft->...tflm", x, x_mf.conj())
+    scot = torch.einsum("...ft,...mlft->...tflm", x_abs, x_mf_abs)
+    corr = corr / torch.sqrt(scot + 1.0e-12)
+    B, T, F = corr.shape[:3]
+    corr_flat = torch.view_as_real(corr).reshape(B, T, F, -1)
+    if return_complex:
+        return corr_flat, corr
+    return corr_flat
+
+
+def sanitize_corr(z_flat, z_c=None):
+    """Clamp SCOT-space tensors so FiLM/gate cannot see NaN/Inf."""
+    z_flat = torch.nan_to_num(z_flat, nan=0.0, posinf=0.0, neginf=0.0).clamp(-2.0, 2.0)
+    if z_c is None:
+        return z_flat
+    z_c = torch.complex(
+        torch.nan_to_num(z_c.real, nan=0.0, posinf=0.0, neginf=0.0).clamp(-2.0, 2.0),
+        torch.nan_to_num(z_c.imag, nan=0.0, posinf=0.0, neginf=0.0).clamp(-2.0, 2.0),
+    )
+    return z_flat, z_c
+
+
+def corr_flat_to_filter_layout(z_flat, num_mics):
+    """B, N, T, F, 2ML → complex B, N, M, L, F, T (same layout as w)."""
+    B, N, T, F, two_ml = z_flat.shape
+    ml = two_ml // 2
+    z = torch.view_as_complex(z_flat.reshape(B, N, T, F, ml, 2))
+    L = ml // num_mics
+    z = z.reshape(B, N, T, F, L, num_mics).permute(0, 1, 5, 4, 3, 2).contiguous()
+    return z
+
+
+def smooth_time_box(x, half):
+    """Centered box average over the last (time) axis; complex-safe. half=0 → identity.
+
+    Turns instantaneous rank-1 outer products into expectation-style statistics
+    (the analogue of PSD recursive averaging in classical multi-frame Wiener).
+    """
+    if half <= 0:
+        return x
+    T = x.shape[-1]
+    csum = torch.cat([torch.zeros_like(x[..., :1]), x.cumsum(dim=-1)], dim=-1)
+    idx = torch.arange(T, device=x.device)
+    hi = torch.clamp(idx + half + 1, max=T)
+    lo = torch.clamp(idx - half, min=0)
+    denom = (hi - lo).to(x.real.dtype if x.is_complex() else x.dtype)
+    return (csum[..., hi] - csum[..., lo]) / denom
+
+
+def identity_tap_real_index(num_mics, L_time, L_h, L_p, ref_ch=0):
+    """Flat real index of the current-bin (identity) tap.
+
+    Matches ``corr_flat_to_filter_layout``: complex layout is (L, M) with
+    ``center_L = L_h * L_time + L_p``.
+    """
+    center_L = int(L_h) * int(L_time) + int(L_p)
+    cidx = center_L * int(num_mics) + int(ref_ch)
+    return 2 * cidx
+
+
+def pack_hermitian(R):
+    """Independent coords of a Hermitian matrix, as a real vector.
+
+    R: B, L, L, F, T complex → B, T, F, L²
+    (diagonal real, then upper-triangle real/imag). The MSE-optimal linear
+    filter is a function of (R, r_xs); RecorrNet previously stored only the
+    center column of R, which does not determine a useful w.
+    """
+    L = R.shape[1]
+    Rt = R.permute(0, 4, 3, 1, 2).contiguous()  # B, T, F, L, L
+    diag = Rt.diagonal(dim1=-2, dim2=-1).real
+    idx_i, idx_j = torch.triu_indices(L, L, offset=1, device=R.device)
+    off = torch.view_as_real(Rt[..., idx_i, idx_j]).flatten(-2)
+    return torch.cat([diag, off], dim=-1)
+
+
+def filter_list_to_flat(m_list, num_mics):
+    """List of complex B, M_o, M, L, F, T → B, N, T, F, 2ML (corr-flat layout)."""
+    parts = []
+    for m_k in m_list:
+        w = m_k[:, 0]  # B, M, L, F, T
+        B, M, L, F, T = w.shape
+        w = w.permute(0, 2, 1, 3, 4).reshape(B, L * M, F, T).permute(0, 3, 2, 1)
+        parts.append(torch.view_as_real(w.contiguous()).reshape(B, T, F, -1))
+    return torch.stack(parts, dim=1)
 
 
 class CrossSpkBlock(nn.Module):
@@ -195,15 +279,16 @@ class AttractorSplit(nn.Module):
         self.dec = AttractorDecoder(d_model, n_head, dropout_rate)
         self.pres_linear = nn.Linear(d_model, 1)
         self.split = SplitModule(d_model)
+        self.max_n_spks = max_n_spks
         self.pe_tf = self.get_2d_sinusoids(5000, 1500, d_model)
                 
 
     def forward(self, x, n_spks=None, prob_thres=0.5):
         # x: B, T, F, C
         # Example usage:
-        #   - n_spks=None: estimate speakers based on probability (inference mode, B=1)
-        #   - n_spks=2: all samples have 2 speakers (training mode or inference mode with fixed number of speakers)
-        #   - n_spks=torch.tensor([2, 3, 1]): batch samples have 2, 3, 1 speakers respectively
+        #   - n_spks=None: estimate speakers from presence probs (inference, B=1)
+        #   - n_spks=2: all samples have 2 speakers (training)
+        #   - n_spks=torch.tensor([2, 3, 1]): per-sample counts (training)
 
         kv = self.layernorm(x)
         B, T, F, C = kv.shape
@@ -211,7 +296,15 @@ class AttractorSplit(nn.Module):
         q = self.spk_query.expand(B, -1, -1) # B, K+1, C
 
         # add 2d positional encoding and decode for attractor
-        kv = kv + self.pe_tf[:T, :F, :].unsqueeze(0).to(kv.device) # B, T, F, C
+        # Sinusoids are not learned; extend the table if a clip is longer than
+        # the 5000-frame cache (STFT hop 64 @ 8 kHz ≈ 40 s).
+        if T > self.pe_tf.shape[0] or F > self.pe_tf.shape[1]:
+            self.pe_tf = self.get_2d_sinusoids(
+                max(T, int(self.pe_tf.shape[0])),
+                max(F, int(self.pe_tf.shape[1])),
+                C,
+            )
+        kv = kv + self.pe_tf[:T, :F, :].unsqueeze(0).to(device=kv.device, dtype=kv.dtype) # B, T, F, C
         kv = kv.reshape(B, -1, C)
 
         att = self.dec(q, kv) # B, K+1, C
@@ -224,8 +317,11 @@ class AttractorSplit(nn.Module):
         speaker_mask, x_residual = None, None
         if n_spks is None: # 1. Inference mode: estimate number of speakers based on probability
             assert x.size(0) == 1, "Inference mode (n_spks=None) assumes batch size of 1" # Assuming batch size is 1
-            active_spks = (probs[0,1:] > prob_thres).nonzero(as_tuple=True)[0]
-            x = x[:, 1:len(active_spks)+1] # B, estimated_K, T, F, C
+            # Count only speaker slots 1..max_n_spks (not residual/extra tokens).
+            # Training turns on a prefix of attractors, so take the first n_est.
+            n_est = int((probs[0, 1 : 1 + self.max_n_spks] > prob_thres).sum().item())
+            n_est = max(n_est, 1)
+            x = x[:, 1 : 1 + n_est] # B, estimated_K, T, F, C
         else:
             assert isinstance(n_spks, torch.Tensor), "n_spks must be None or torch.Tensor"  # Training mode with variable speakers per batch
             B, Kp2 = probs.shape
@@ -259,6 +355,169 @@ class AttractorSplit(nn.Module):
         
         return torch.cat([t_sinusoid, f_sinusoid], dim=-1) # T, F, C
     
+
+class RecorrFiLM(nn.Module):
+    """Identity-init FiLM: inject embedded re-correlation into decoder features.
+
+    Zero-init Linear so gamma=0, beta=0 at construction → output == input.
+    pair=True concatenates (z_xx, r_xs) on the channel axis (Wiener pair).
+    """
+
+    def __init__(self, d_model, d_corr, kernel_sizes=(3, 3), pair=False):
+        super().__init__()
+        k0, k1 = kernel_sizes
+        in_ch = 2 * d_corr if pair else d_corr
+        self.pair = pair
+        self.embed = nn.Sequential(
+            nn.Conv2d(in_ch, 4 * d_model, kernel_size=k0, padding=k0 // 2),
+            nn.SiLU(),
+            nn.Conv2d(4 * d_model, d_model, kernel_size=k1, padding=k1 // 2),
+        )
+        self.norm = nn.RMSNorm(d_model)
+        self.film = nn.Linear(d_model, 2 * d_model)
+        nn.init.zeros_(self.film.weight)
+        nn.init.zeros_(self.film.bias)
+
+    def forward(self, features, z_flat):
+        # features: B, N, T, F, C
+        # z_flat:   B, N, T, F, d_corr
+        B, N, T, F, C = features.shape
+        z = z_flat.reshape(B * N, T, F, -1).permute(0, 3, 1, 2)
+        z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
+        h = self.embed(z).permute(0, 2, 3, 1)
+        h = self.norm(h)
+        gamma, beta = self.film(h).chunk(2, dim=-1)
+        # Bound modulation; tanh(0)=0 so identity-init is preserved.
+        gamma = torch.tanh(gamma)
+        beta = torch.tanh(beta)
+        feat = features.reshape(B * N, T, F, C)
+        return (feat * (1.0 + gamma) + beta).reshape(B, N, T, F, C)
+
+
+class FilterResidualGate(nn.Module):
+    """Zero-init complex scalar gate g for w = w_nn + g ⊙ z."""
+
+    def __init__(self, d_model):
+        super().__init__()
+        self.net = nn.Linear(d_model, 2)
+        nn.init.zeros_(self.net.weight)
+        nn.init.zeros_(self.net.bias)
+        self.act = nn.Tanh()
+
+    def forward(self, x):
+        # x: B, N, T, F, C  →  complex g: B, N, T, F
+        g = self.act(self.net(x))
+        return torch.complex(g[..., 0].contiguous(), g[..., 1].contiguous())
+
+
+class FilterPairResidualGate(nn.Module):
+    """Pair residual: w ← w_nn + g_r ⊙ r_xs + g_x ⊙ z_xx.
+
+    Gates see ``concat(h, r_xs, z_xx)`` so they can mix the Wiener pair, not
+    only decoder features. Weights start at 0. ``g_x`` bias stays 0 (mixture
+    auto-corr must not leak into a pretrained filter). ``g_r`` bias defaults
+    to 0 so identity holds even after ``r_xs`` leaves 0; SI-SNR opens ``g_r``
+    only if the residual helps.
+    """
+
+    def __init__(self, d_model, d_corr, g_r_bias=0.0):
+        super().__init__()
+        in_dim = int(d_model) + 2 * int(d_corr)
+        self.g_r = nn.Linear(in_dim, 2)
+        self.g_x = nn.Linear(in_dim, 2)
+        nn.init.zeros_(self.g_r.weight)
+        nn.init.zeros_(self.g_r.bias)
+        nn.init.zeros_(self.g_x.weight)
+        nn.init.zeros_(self.g_x.bias)
+        self.g_r.bias.data[0] = float(g_r_bias)
+        self.act = nn.Tanh()
+
+    def forward(self, h, r_flat, z_xx_flat):
+        r_flat = r_flat.detach()
+        z_xx_flat = z_xx_flat.detach()
+        x = torch.cat([h, r_flat, z_xx_flat], dim=-1)
+        gr = self.act(self.g_r(x))
+        gx = self.act(self.g_x(x))
+        return (
+            torch.complex(gr[..., 0].contiguous(), gr[..., 1].contiguous()),
+            torch.complex(gx[..., 0].contiguous(), gx[..., 1].contiguous()),
+        )
+
+
+class PairCondFilterHead(nn.Module):
+    """Direct 9-tap filter: the output *is* w, not a residual on WSJ/SR w_nn.
+
+    Same observations as a bin-local linear Wiener — (r_xs, diag(R), packed R)
+    — plus decoder h. D and R stay detached. r_xs may stay in-graph. No
+    closed-form w as input. Last-layer weight 0 + identity-tap bias → Ŷ=X
+    at construction only; no tanh so Wiener-scale taps are representable.
+    """
+
+    def __init__(
+        self,
+        d_model,
+        d_corr,
+        n_taps,
+        r_pack_dim,
+        num_mics=1,
+        L_time=3,
+        L_h=1,
+        L_p=1,
+        ref_ch=0,
+        clamp=8.0,
+    ):
+        super().__init__()
+        in_dim = int(d_model) + int(d_corr) + int(n_taps) + int(r_pack_dim)
+        hidden = int(d_model)
+        self.clamp = float(clamp)
+        self.fc1 = nn.Linear(in_dim, hidden)
+        self.act = nn.SiLU()
+        self.fc2 = nn.Linear(hidden, int(d_corr))
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+        self.identity_re = identity_tap_real_index(
+            num_mics, L_time, L_h, L_p, ref_ch=ref_ch
+        )
+        self.fc2.bias.data[self.identity_re] = 1.0
+
+    def forward(self, h, r_flat, d_flat, r_pack, detach_r=True):
+        r_in = r_flat.detach() if detach_r else r_flat
+        x = torch.cat(
+            [
+                h,
+                r_in,
+                d_flat.detach(),
+                r_pack.detach(),
+            ],
+            dim=-1,
+        )
+        w = self.fc2(self.act(self.fc1(x)))
+        return w.clamp(-self.clamp, self.clamp)
+
+
+class RxsHead(nn.Module):
+    """Predict r_xs as a speaker-wise residual on mixture SCOT z_xx.
+
+    Input is ``concat(h, z_xx)``. Last linear is zero-init so pred=0 at
+    construction (identity Recorr). ``2*tanh`` matches ``sanitize_corr``
+    clamp [-2, 2].
+    """
+
+    def __init__(self, d_model, d_corr, out_scale=2.0):
+        super().__init__()
+        hidden = int(d_model)
+        self.out_scale = float(out_scale)
+        self.fc1 = nn.Linear(int(d_model) + int(d_corr), hidden)
+        self.act = nn.SiLU()
+        self.fc2 = nn.Linear(hidden, int(d_corr))
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+        self.net = self.fc2  # alias for weight logs / older tests
+
+    def forward(self, h, z_xx):
+        x = torch.cat([h, z_xx], dim=-1)
+        return self.out_scale * torch.tanh(self.fc2(self.act(self.fc1(x))))
+
 
 class FilterEstimator(nn.Module):
     def __init__(self, d_model, num_mics, taps_freq, taps_frame, MIMO=True):
