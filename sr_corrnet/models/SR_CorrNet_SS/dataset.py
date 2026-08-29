@@ -23,6 +23,8 @@ def _n_spks_from_subset_name(name: str) -> int:
 
 def _kind_from_subset_name(name: str) -> str:
     s = str(name)
+    if s.endswith("_headset") or "_headset" in s:
+        return "headset"
     if s.endswith("_clean") or "_clean" in s:
         return "clean"
     if s.endswith("_reverb") or "_reverb" in s:
@@ -32,18 +34,26 @@ def _kind_from_subset_name(name: str) -> str:
     return "other"
 
 
-def _build_concat_sample_weights(dataset_sub, weight_cfg, kind_weight_cfg=None):
+def _build_concat_sample_weights(
+    dataset_sub, weight_cfg, kind_weight_cfg=None, kind_n_spks_weight_cfg=None,
+):
     """Per-index sampling weights for ConcatDataset (upsample high-N mixes)."""
-    if not weight_cfg and not kind_weight_cfg:
+    if not weight_cfg and not kind_weight_cfg and not kind_n_spks_weight_cfg:
         return None
     wmap = {int(k): float(v) for k, v in (weight_cfg or {}).items()}
     kind_map = {str(k): float(v) for k, v in (kind_weight_cfg or {}).items()}
+    kind_n_map = {}
+    for kind, nw in (kind_n_spks_weight_cfg or {}).items():
+        kind_n_map[str(kind)] = {int(k): float(v) for k, v in dict(nw).items()}
     weights = []
     summary = {}
     for sub_dir, ds in dataset_sub.items():
         n = _n_spks_from_subset_name(sub_dir)
-        w = float(wmap.get(n, 1.0))
         kind = _kind_from_subset_name(sub_dir)
+        if kind in kind_n_map:
+            w = float(kind_n_map[kind].get(n, 1.0))
+        else:
+            w = float(wmap.get(n, 1.0))
         w *= float(kind_map.get(kind, 1.0))
         weights.extend([w] * len(ds))
         summary[sub_dir] = (len(ds), w, kind, n)
@@ -52,11 +62,14 @@ def _build_concat_sample_weights(dataset_sub, weight_cfg, kind_weight_cfg=None):
         return None
     logger.info("sample_weight (count, weight → expected share):")
     by_n = {}
+    by_kind = {}
     for sub_dir, (n_utts, w, kind, n) in summary.items():
         share = 100.0 * (n_utts * w) / total_w
         logger.info(f"  {sub_dir}: n={n_utts} w={w:g} kind={kind} → ~{share:.1f}% of draws")
         by_n[n] = by_n.get(n, 0.0) + share
+        by_kind[kind] = by_kind.get(kind, 0.0) + share
     logger.info("  by n_spks → " + " ".join(f"N={k}:{v:.1f}%" for k, v in sorted(by_n.items())))
+    logger.info("  by kind → " + " ".join(f"{k}:{v:.1f}%" for k, v in sorted(by_kind.items())))
     return torch.tensor(weights, dtype=torch.double)
 
 
@@ -100,6 +113,7 @@ def get_multi_dataloaders(partitions, config):
                     dataset_sub,
                     dataset_config.get("n_spks_sample_weight"),
                     dataset_config.get("kind_sample_weight"),
+                    dataset_config.get("kind_n_spks_sample_weight"),
                 )
             else:
                 concat.sample_weights = None
